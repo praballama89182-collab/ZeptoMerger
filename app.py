@@ -542,6 +542,47 @@ def period_total_summary(ads, sales):
     return m.sort_values("AdType")
 
 
+def window_gmv(sales, month_keys):
+    """GMV of the sales rows in month_keys — only when the sales file
+    covers every one of those months. Otherwise None: TACOS would mix
+    ad months with a different sales window (e.g. 13 months of ads
+    against one month of sales)."""
+    if sales is None or sales.empty:
+        return None
+    keys = {int(k) for k in list(month_keys) if pd.notna(k)}
+    if not keys:
+        return None
+    sales_keys = set(sales["MonthKey"].dropna().astype(int).unique())
+    if not keys.issubset(sales_keys):
+        return None
+    return float(sales[sales["MonthKey"].isin(keys)]["GMV"].sum())
+
+
+def adtype_summary(ads_h, overall_gmv=None):
+    """One row per Ad Type (SP vs SB) plus a Total row, over the whole
+    loaded window — the compact ad-type summary. Spend, revenue, orders
+    and ratios come from the headline level only (no double-counting).
+    Share of spend is each type's share of total ad spend. TACOS is the
+    type's spend over the whole sales-window GMV (NaN when no sales file
+    is loaded)."""
+    if ads_h is None or ads_h.empty:
+        return pd.DataFrame()
+    summ = aggregate_ads(ads_h, ["AdType"])
+    tot = aggregate_ads(ads_h.assign(_all="Total"), ["_all"]).rename(
+        columns={"_all": "AdType"}
+    )
+    out = pd.concat([summ, tot], ignore_index=True)
+    total_spend = float(tot["Spend"].iloc[0])
+    out["Share of spend"] = (
+        out["Spend"] / total_spend * 100 if total_spend else 0
+    )
+    if overall_gmv:
+        out["TACOS"] = out["Spend"] / float(overall_gmv) * 100
+    else:
+        out["TACOS"] = np.nan
+    return out
+
+
 def align_period_ads(ads, sales, enabled=True):
     """Match dateless ad rows to the single sales month, if there is one.
 
@@ -2716,6 +2757,67 @@ function fallbackAnswer(){
   return 'I can answer from your uploaded files — try one of these:<br>• Overall totals: “What is our overall ROAS?”<br>• Months: “Which month had the best ROAS, and why?”<br>• Campaigns, products, categories, keywords, cities: “Which campaign spent the most this month?”<br>• Days and weeks (sales): “Which day of the week in December had the best sales?”<br>• Inventory: “Which products have less than 30 days of cover?”<br>• Regions: “Which region has the lowest DOH?”<br>• Growth: “How did this month compare with last month?”<br>Daily and weekly <i>ad</i> values need an ad file with daily dates — your ad files are monthly, so I never invent them.';
 }
 
+// ---------- voice choice (speechSynthesis voices) ----------------------
+// The browser supplies the voices; this only lists and picks them —
+// nothing is downloaded and nothing leaves the device. The choice is
+// saved on the parent page (window.parent.__zeptoVoiceName) so the
+// floating box and the Voice Assistant section share it. Default: a
+// female voice when one is available (names like "Google UK English
+// Female", "Microsoft Zira", "Samantha", "Aria"), else the first
+// English voice. Safe to load in node: every function guards window.
+var VOICE_STATE = {voices: [], name: null};
+function loadVoices(){
+  try{
+    if(typeof window === 'undefined' || !window.speechSynthesis) return [];
+    VOICE_STATE.voices = window.speechSynthesis.getVoices().filter(function(v){
+      return ((v.lang || '').toLowerCase().indexOf('en') === 0);
+    });
+  }catch(e){ VOICE_STATE.voices = []; }
+  return VOICE_STATE.voices;
+}
+var FEMALE_VOICE_RE = /female|zira|samantha|aria|jenny|natasha|sonia|heera|priya|karen|moira|tessa|veena|fiona|susan|ava|allison|joana|serena|laura|monica|google uk english female/i;
+function pickDefaultVoice(){
+  var vs = VOICE_STATE.voices;
+  if(!vs.length) return null;
+  for(var i = 0; i < vs.length; i++){ if(FEMALE_VOICE_RE.test(vs[i].name)) return vs[i]; }
+  for(var j = 0; j < vs.length; j++){ if(/^en[-_](IN|GB)/i.test(vs[j].lang || '')) return vs[j]; }
+  return vs[0];
+}
+function currentVoice(){
+  var vs = VOICE_STATE.voices.length ? VOICE_STATE.voices : loadVoices();
+  if(VOICE_STATE.name){
+    for(var i = 0; i < vs.length; i++){ if(vs[i].name === VOICE_STATE.name) return vs[i]; }
+  }
+  return pickDefaultVoice();
+}
+function restoreVoiceName(){
+  try{
+    if(typeof window !== 'undefined' && window.parent && window.parent.__zeptoVoiceName)
+      VOICE_STATE.name = window.parent.__zeptoVoiceName;
+  }catch(e){}
+}
+function saveVoiceName(n){
+  VOICE_STATE.name = n;
+  try{ if(typeof window !== 'undefined' && window.parent) window.parent.__zeptoVoiceName = n; }catch(e){}
+}
+function populateVoiceSelect(sel){
+  if(!sel) return;
+  var vs = loadVoices();
+  sel.innerHTML = '';
+  if(!vs.length){
+    var o0 = document.createElement('option');
+    o0.textContent = 'Default voice'; sel.appendChild(o0);
+    return;
+  }
+  vs.forEach(function(v){
+    var o = document.createElement('option');
+    o.value = v.name; o.textContent = v.name + ' (' + v.lang + ')';
+    sel.appendChild(o);
+  });
+  var cur = currentVoice();
+  if(cur) sel.value = cur.name;
+}
+
 function answer(q0){
   var q = (q0 || '').toLowerCase().trim();
   if(!q) return fallbackAnswer();
@@ -3576,6 +3678,7 @@ function answer(q0){
       if(!plain){ micPausedForSpeak = false; return; }
       var u = new SpeechSynthesisUtterance(plain);
       u.lang = 'en-IN';
+      try{ var _v = currentVoice(); if(_v) u.voice = _v; }catch(e){}
       u.onend = u.onerror = function(){
         if(micPausedForSpeak){ micPausedForSpeak = false; resumeMic(); }
       };
@@ -3625,6 +3728,20 @@ function answer(q0){
   });
   document.getElementById('qa-ask').onclick = function(){ ask(input.value); };
   input.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ ask(input.value); } });
+  // ---- voice choice ------------------------------------------------------
+  // The list comes from the browser; picking a female voice when one is
+  // available is the default. The choice is shared with the floating box.
+  var voiceSel = document.getElementById('qa-voice-select');
+  restoreVoiceName();
+  populateVoiceSelect(voiceSel);
+  try{
+    if(window.speechSynthesis && window.speechSynthesis.addEventListener)
+      window.speechSynthesis.addEventListener('voiceschanged', function(){ populateVoiceSelect(voiceSel); });
+    else if(window.speechSynthesis) window.speechSynthesis.onvoiceschanged = function(){ populateVoiceSelect(voiceSel); };
+  }catch(e){}
+  if(voiceSel) voiceSel.onchange = function(){ saveVoiceName(voiceSel.value); };
+  var voiceTest = document.getElementById('qa-voice-test');
+  if(voiceTest) voiceTest.onclick = function(){ speak('Hello! I am your Zepto assistant. Ask me about your campaigns, products or inventory.'); };
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(SR){
     rec = new SR();
@@ -3678,6 +3795,11 @@ QA_HTML = """<div id="qa-root" style="font-family:-apple-system,'Segoe UI',Robot
 <div style="display:flex;align-items:center;gap:12px;">
 <button id="qa-mic" class="qa-mic" title="Tap to listen — it stays on until you tap it again">🎙️</button>
 <span id="qa-mic-status" style="font-size:13px;color:#6B7280;">Tap the mic to listen — it stays on until you tap it again, or type below.</span>
+</div>
+<div style="display:flex;gap:8px;margin-top:12px;align-items:center;">
+<label for="qa-voice-select" style="font-size:13px;color:#4338CA;flex:none;">Voice:</label>
+<select id="qa-voice-select" style="flex:1;min-width:0;padding:9px 10px;border:1px solid #C7D2FE;border-radius:8px;font-size:14px;color:#1E1B4B;background:#fff;"></select>
+<button id="qa-voice-test" class="qa-chip" style="margin:0;flex:none;" title="Hear this voice">▶ Test</button>
 </div>
 <div style="display:flex;gap:8px;margin-top:12px;">
 <input id="qa-input" class="qa-input" type="text" placeholder="Ask about campaigns, months, products, inventory…" autocomplete="off">
@@ -3740,6 +3862,11 @@ FLOAT_HTML = r"""<div id="fl-root" style="font-family:-apple-system,'Segoe UI',R
 <div id="fl-head" class="fl-head" title="Drag to move this box anywhere"><b>⠿ 💬 Ask your data</b><button id="fl-close" class="fl-close" title="Close">✕</button></div>
 <div style="font-size:11px;color:#9CA3AF;margin-top:2px;">Drag the header to move this box. Double-click the 💬 button to put it back.</div>
 <div><button id="fl-voice" class="fl-tgl on">🔊 Voice: On</button><button id="fl-hover" class="fl-tgl on">👆 Hover read: On</button></div>
+<div style="display:flex;gap:6px;margin-top:8px;align-items:center;">
+<label for="fl-voice-select" style="font-size:12px;color:#4338CA;flex:none;">Voice:</label>
+<select id="fl-voice-select" style="flex:1;min-width:0;padding:6px;border:1px solid #C7D2FE;border-radius:8px;font-size:12px;color:#1E1B4B;background:#fff;"></select>
+<button id="fl-voice-test" class="fl-tgl" style="margin:0;flex:none;" title="Hear this voice">▶ Test</button>
+</div>
 <div style="display:flex;align-items:center;gap:8px;margin-top:10px;">
 <button id="fl-mic" class="fl-mic" title="Tap to listen — it stays on until you tap it again">🎙️</button>
 <span id="fl-mic-status" style="font-size:12px;color:#6B7280;">Tap the mic to listen — it stays on until you tap it again, or type below.</span>
@@ -3892,6 +4019,7 @@ __QA_ENGINE__
       if(!plain){ micPausedForSpeak = false; return; }
       var u = new SpeechSynthesisUtterance(plain);
       u.lang = 'en-IN';
+      try{ var _v = currentVoice(); if(_v) u.voice = _v; }catch(e){}
       u.onend = u.onerror = function(){
         if(micPausedForSpeak){ micPausedForSpeak = false; resumeMic(); }
       };
@@ -4013,6 +4141,18 @@ __QA_ENGINE__
   });
   document.getElementById('fl-ask').onclick = function(){ ask(input.value); };
   input.addEventListener('keydown', function(e){ if(e.key === 'Enter'){ ask(input.value); } });
+  // ---- voice choice (shared with the Voice Assistant section) -----------
+  var voiceSel = document.getElementById('fl-voice-select');
+  restoreVoiceName();
+  populateVoiceSelect(voiceSel);
+  try{
+    if(window.speechSynthesis && window.speechSynthesis.addEventListener)
+      window.speechSynthesis.addEventListener('voiceschanged', function(){ populateVoiceSelect(voiceSel); });
+    else if(window.speechSynthesis) window.speechSynthesis.onvoiceschanged = function(){ populateVoiceSelect(voiceSel); };
+  }catch(e){}
+  if(voiceSel) voiceSel.onchange = function(){ saveVoiceName(voiceSel.value); };
+  var voiceTest = document.getElementById('fl-voice-test');
+  if(voiceTest) voiceTest.onclick = function(){ speak('Hello! I am your Zepto assistant. Ask me about your campaigns, products or inventory.', false); };
   var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if(SR){
     rec = new SR();
@@ -4641,6 +4781,28 @@ def main():
             win_ads = pd.DataFrame()
             if cmp is not None and cmp["current"]["ads_keys"]:
                 win_ads = ads_h[ads_h["MonthKey"].isin(cmp["current"]["ads_keys"])]
+            gmv_all = window_gmv(
+                sales, ads_h["MonthKey"].dropna().unique()
+            )
+            summ = adtype_summary(ads_h, gmv_all)
+            if not summ.empty:
+                st.subheader("Ad type summary — SP vs SB")
+                summ_cols = [
+                    "AdType", "Impressions", "Clicks", "CPC", "CPM",
+                    "Spend", "Orders", "Revenue", "ROAS", "ACOS",
+                    "Share of spend", "TACOS",
+                ]
+                st.dataframe(
+                    summ[[c for c in summ_cols if c in summ.columns]],
+                    width="stretch", hide_index=True,
+                )
+                st.caption(
+                    "Whole loaded window, headline level only (no "
+                    "double-counting). Share of spend is each type's share "
+                    "of total ad spend; TACOS is the type's spend over the "
+                    "sales GMV of the same months, and is blank when the "
+                    "sales file does not cover all the ad months."
+                )
             by_type = aggregate_ads(win_ads, ["AdType", "MonthLabel"]) if not win_ads.empty else pd.DataFrame()
             if not by_type.empty:
                 st.subheader("Spend & revenue by ad type and month")
@@ -5461,6 +5623,8 @@ def build_workbook(ads, sales, inv):
     if not ads.empty:
         h = headline_ads(ads)
         sheets["Overview"] = aggregate_ads(h, ["AdType", "MonthLabel"])
+        gmv_wb = window_gmv(sales, h["MonthKey"].dropna().unique())
+        sheets["AdType_Summary"] = adtype_summary(h, gmv_wb)
         sheets["Monthly_MoM"] = monthly_summary(ads, sales)
         sheets["Campaign"] = aggregate_ads(
             ads[ads["Level"] == "campaign"],
