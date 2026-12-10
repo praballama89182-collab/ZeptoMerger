@@ -1,4 +1,7 @@
-streamlit>=1.30.0
+streamlit>=1.67
 pandas>=2.0.0
+numpy>=1.24.0
 openpyxl>=3.1.0
-xlsxwriter>=3.1.0
+python-calamine
+xlsxwriter
+xlrd>=2.0.0
